@@ -48,3 +48,5 @@ next-env.d.ts
 
 # assignment brief (not for the public repo)
 *.pdf
+
+AGENTS.md

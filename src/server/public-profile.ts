@@ -1,15 +1,7 @@
 import type { Profile } from "@/db/schema";
+import type { PublicProfile } from "@/shared/api-types";
 
-/** The only profile fields that ever leave the server. */
-export type PublicProfile = {
-  id: number;
-  name: string;
-  age: number;
-  photoUrl: string;
-  bio: string;
-  location: string;
-  interests: string[];
-};
+export type { PublicProfile };
 
 /**
  * The single serializer for profiles in API responses. Picks public fields

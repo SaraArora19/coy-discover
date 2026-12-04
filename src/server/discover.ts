@@ -1,9 +1,10 @@
 import { and, asc, desc, eq, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@/db/client";
 import { matches, profiles, swipes, type SwipeAction } from "@/db/schema";
+import type { MatchItem } from "@/shared/api-types";
 import { toPublicProfile, type PublicProfile } from "./public-profile";
 
-export type MatchItem = { profile: PublicProfile; matchedAt: string };
+export type { MatchItem };
 
 export type SwipeResult =
   | { ok: true; matched: false }

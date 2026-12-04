@@ -1,8 +1,7 @@
-import { and, asc, desc, eq, ne, notInArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@/db/client";
 import { matches, profiles, swipes, type SwipeAction } from "@/db/schema";
 import { toPublicProfile, type PublicProfile } from "./public-profile";
-import { serialized } from "./serialize";
 
 export type MatchItem = { profile: PublicProfile; matchedAt: string };
 
@@ -33,13 +32,42 @@ export async function getFeed(db: Db, userId: number): Promise<PublicProfile[]> 
 }
 
 /**
+ * Insert the match row for (userId, profileId) only if both like rows exist.
+ * Repeatable: does nothing if either side is missing or a pass, or if the
+ * match already exists. RETURNING tells the caller whether *this* statement
+ * created the match.
+ */
+function insertMatchIfMutual(db: Db, userId: number, profileId: number) {
+  const a = Math.min(userId, profileId);
+  const b = Math.max(userId, profileId);
+  return db.all<{ user_a_id: number }>(sql`
+    INSERT INTO matches (user_a_id, user_b_id)
+    SELECT ${a}, ${b}
+    WHERE EXISTS (
+        SELECT 1 FROM swipes
+        WHERE swiper_id = ${userId} AND target_id = ${profileId} AND action = 'like')
+      AND EXISTS (
+        SELECT 1 FROM swipes
+        WHERE swiper_id = ${profileId} AND target_id = ${userId} AND action = 'like')
+    ON CONFLICT DO NOTHING
+    RETURNING user_a_id
+  `);
+}
+
+/**
  * Record a like or pass. Returns `matched: true` only when this like completes
  * a mutual pair. A pass, or a like on someone who has not liked the user,
  * returns the same `{ matched: false }` whatever the other person did.
  *
- * Runs in one write transaction: the (swiper, target) primary key means a
- * repeat or double-submitted swipe inserts nothing and is rejected, and the
- * first swipe is left untouched.
+ * The write is a single batch: one round trip, run atomically by the
+ * database, so the write lock is held only while it executes. Correctness
+ * comes from constraints alone, not from any in-process locking, so it holds
+ * across several server instances:
+ * - the (swiper, target) primary key makes a repeat or concurrent duplicate
+ *   insert nothing, which is reported as `already_swiped` (409), and the
+ *   first swipe is left untouched;
+ * - `matched` is true only if this batch inserted the match row, and the
+ *   matches primary key allows that at most once per pair.
  */
 export async function recordSwipe(
   db: Db,
@@ -49,38 +77,26 @@ export async function recordSwipe(
 ): Promise<SwipeResult> {
   if (profileId === userId) return { ok: false, error: "self" };
 
-  return serialized(db, () => db.transaction(async (tx) => {
-    const [target] = await tx.select().from(profiles).where(eq(profiles.id, profileId));
-    if (!target) return { ok: false, error: "not_found" } as const;
+  const [target] = await db.select().from(profiles).where(eq(profiles.id, profileId));
+  if (!target) return { ok: false, error: "not_found" };
 
-    const inserted = await tx
-      .insert(swipes)
-      .values({ swiperId: userId, targetId: profileId, action })
-      .onConflictDoNothing()
-      .returning({ targetId: swipes.targetId });
-    if (inserted.length === 0) return { ok: false, error: "already_swiped" } as const;
+  const insertSwipe = db
+    .insert(swipes)
+    .values({ swiperId: userId, targetId: profileId, action })
+    .onConflictDoNothing()
+    .returning({ targetId: swipes.targetId });
 
-    if (action === "pass") return { ok: true, matched: false } as const;
+  let swipeRows: { targetId: number }[];
+  let matchRows: { user_a_id: number }[] = [];
+  if (action === "like") {
+    [swipeRows, matchRows] = await db.batch([insertSwipe, insertMatchIfMutual(db, userId, profileId)]);
+  } else {
+    [swipeRows] = await db.batch([insertSwipe]);
+  }
 
-    const [theirLike] = await tx
-      .select({ swiperId: swipes.swiperId })
-      .from(swipes)
-      .where(
-        and(
-          eq(swipes.swiperId, profileId),
-          eq(swipes.targetId, userId),
-          eq(swipes.action, "like"),
-        ),
-      );
-    if (!theirLike) return { ok: true, matched: false } as const;
-
-    await tx
-      .insert(matches)
-      .values({ userAId: Math.min(userId, profileId), userBId: Math.max(userId, profileId) })
-      .onConflictDoNothing();
-
-    return { ok: true, matched: true, profile: toPublicProfile(target) } as const;
-  })); // libSQL opens this as a "write" (BEGIN IMMEDIATE) transaction.
+  if (swipeRows.length === 0) return { ok: false, error: "already_swiped" };
+  if (matchRows.length === 1) return { ok: true, matched: true, profile: toPublicProfile(target) };
+  return { ok: true, matched: false };
 }
 
 /** Mutual matches only, newest first. */
